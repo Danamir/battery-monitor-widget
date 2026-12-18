@@ -289,11 +289,11 @@ public class BatteryGraphGenerator {
         boolean unzoomedDisplay = prefs.getBoolean("unzoomed_display", false);
         int zoomMult = prefs.getInt("display_zoom_mult", 10);
 
-        int minY = prefs.getInt("min_y_axis", 0);
-        int maxY = prefs.getInt("max_y_axis", 100);
+        float minY = prefs.getInt("min_y_axis", 0);
+        float maxY = prefs.getInt("max_y_axis", 100);
         if (minY >= maxY) {
-            minY = 0;
-            maxY = 100;
+            minY = 0f;
+            maxY = 100f;
         }
 
         // Crop graph to target if enabled and no data above target
@@ -314,60 +314,81 @@ public class BatteryGraphGenerator {
             if (!hasDataAboveTarget && maxY > highTargetPercent) {
                 maxY = highTargetPercent;
                 if (minY >= maxY) {
-                    minY = 0;
+                    minY = 0f;
                 }
             }
         }
 
         // Apply vertical zoom if zoomed display is enabled
         if (zoomedDisplay && zoomMult > 1 && dataPoints != null && !dataPoints.isEmpty()) {
-            int originalRange = maxY - minY;
-            int newRange = Math.max(1, originalRange / zoomMult);
+            float originalRange = maxY - minY;
+            float newRange = Math.max(1f, originalRange / zoomMult);
 
-            float minBatteryLevel = 100f;
-            float maxBatteryLevel = 0f;
+            HybridBatteryData lastPoint = dataPoints.get(dataPoints.size() - 1);
+            float currentLevel = lastPoint.getBatteryLevel();
+
+            float minBatteryLevel = Float.MAX_VALUE;
+            float maxBatteryLevel = -Float.MAX_VALUE;
+            float firstVisibleLevel = dataPoints.get(0).getBatteryLevel();
+            boolean foundVisible = false;
+
             for (int i = 0, n = dataPoints.size(); i < n; i++) {
-                float lvl = dataPoints.get(i).getBatteryLevel();
+                HybridBatteryData data = dataPoints.get(i);
+                if (data.getTimestamp() < startTime) {
+                    continue;
+                }
+                float lvl = data.getBatteryLevel();
+                if (!foundVisible) {
+                    firstVisibleLevel = lvl;
+                    foundVisible = true;
+                }
                 if (lvl < minBatteryLevel) minBatteryLevel = lvl;
                 if (lvl > maxBatteryLevel) maxBatteryLevel = lvl;
             }
 
-            boolean isRising = false;
-            if (dataPoints.size() >= 2) {
-                isRising = dataPoints.get(dataPoints.size() - 1).getBatteryLevel() > dataPoints.get(0).getBatteryLevel();
+            if (!foundVisible) {
+                minBatteryLevel = currentLevel;
+                maxBatteryLevel = currentLevel;
             }
 
-            int margin = Math.max(1, newRange / 10);
+            boolean isRising = (currentLevel != firstVisibleLevel)
+                    ? (currentLevel > firstVisibleLevel)
+                    : lastPoint.isCharging();
+
+            // Place the zoomed window with a 25% margin so the graph stays clear of rounded corners
+            float margin = newRange * 0.25f;
             if (isRising) {
-                maxY = Math.min(100, (int) Math.ceil(maxBatteryLevel + margin));
+                maxY = maxBatteryLevel + margin;
                 minY = maxY - newRange;
             } else {
-                minY = Math.max(0, (int) Math.floor(minBatteryLevel - margin));
+                minY = minBatteryLevel - margin;
                 maxY = minY + newRange;
             }
 
-            if (minY < 0) {
-                maxY += -minY;
-                minY = 0;
+            // Soft-clamp to [0, 100] first so mid-range views don't waste space outside normal bounds
+            if (minY < 0f) {
+                maxY -= minY;
+                minY = 0f;
             }
-            if (maxY > 100) {
-                minY -= (maxY - 100);
-                maxY = 100;
+            if (maxY > 100f) {
+                minY -= (maxY - 100f);
+                maxY = 100f;
             }
 
-            minY = Math.max(0, minY);
-            maxY = Math.min(100, maxY);
-
-            if (minY >= maxY) {
-                if (isRising) {
-                    minY = Math.max(0, maxY - 1);
-                } else {
-                    maxY = Math.min(100, minY + 1);
-                }
+            // Guarantee the current level always lands within the 0.25–0.75 vertical range
+            // so it is never off-screen or clipped by the widget's rounded corners
+            float minAllowedMinY = currentLevel - 0.75f * newRange;
+            float maxAllowedMinY = currentLevel - 0.25f * newRange;
+            if (minY < minAllowedMinY) {
+                minY = minAllowedMinY;
+                maxY = minY + newRange;
+            } else if (minY > maxAllowedMinY) {
+                minY = maxAllowedMinY;
+                maxY = minY + newRange;
             }
         }
 
-        final float invYRange = 1.0f / (float) (maxY - minY);
+        final float invYRange = 1.0f / (maxY - minY);
 
         int normalColor = prefs.getInt("graph_line_color", 0xFF00D505);
         int lowColor = prefs.getInt("battery_low_color", 0xFFFFFF23);
