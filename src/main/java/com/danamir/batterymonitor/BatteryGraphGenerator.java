@@ -645,7 +645,7 @@ public class BatteryGraphGenerator {
                 }
             }
 
-            if (!usageRateFill && !fillWithLineColor) {
+            if (!usageRateFill) {
                 Path fillPath = new Path();
                 boolean firstPoint = true;
 
@@ -901,7 +901,12 @@ public class BatteryGraphGenerator {
 
             Map<String, String> values = precomputedValues;
             if (values == null) {
-                List<HybridBatteryData> reuseData = (!zoomedDisplay && !unzoomedDisplay) ? dataPoints : null;
+                List<HybridBatteryData> reuseData = null;
+                if (!zoomedDisplay && !unzoomedDisplay && !dataPoints.isEmpty()) {
+                    reuseData = (dataPoints.get(0).getTimestamp() < startTime)
+                            ? dataPoints.subList(1, dataPoints.size())
+                            : dataPoints;
+                }
                 values = BatteryUtils.calculateValues(context, true, reuseData);
             }
 

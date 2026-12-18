@@ -43,14 +43,28 @@ public class BatteryWidgetProvider extends AppWidgetProvider {
         }
         final Context appContext = context.getApplicationContext();
         final int[] idsCopy = appWidgetIds.clone();
-        BackgroundExecutor.scheduleRender(() -> updateWidgetsNow(appContext, idsCopy), 0);
+        final PendingResult pendingResult = goAsync();
+        BackgroundExecutor.runRender(() -> {
+            try {
+                updateWidgetsNow(appContext, idsCopy);
+            } finally {
+                pendingResult.finish();
+            }
+        });
     }
 
     @Override
     public void onAppWidgetOptionsChanged(Context context, AppWidgetManager appWidgetManager, int appWidgetId, Bundle newOptions) {
         super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions);
         final Context appContext = context.getApplicationContext();
-        BackgroundExecutor.scheduleRender(() -> updateWidgetsNow(appContext, new int[]{appWidgetId}), 0);
+        final PendingResult pendingResult = goAsync();
+        BackgroundExecutor.runRender(() -> {
+            try {
+                updateWidgetsNow(appContext, new int[]{appWidgetId});
+            } finally {
+                pendingResult.finish();
+            }
+        });
     }
 
     @Override
@@ -69,6 +83,8 @@ public class BatteryWidgetProvider extends AppWidgetProvider {
             if (level >= 0 && scale > 0) {
                 int batteryPct = (int) ((level / (float) scale) * 100);
                 BatteryDataManager.getInstance(context).addDataPoint(batteryPct, isCharging);
+                final PendingResult pendingResult = goAsync();
+                BackgroundExecutor.flushPendingIo(pendingResult::finish);
             }
         }
     }
@@ -105,11 +121,18 @@ public class BatteryWidgetProvider extends AppWidgetProvider {
         List<StatusData> statusData =
             StatusManager.getInstance(context).getStatusData("user_present", displayHours);
 
-        List<HybridBatteryData> reuseForValues = (!zoomedDisplay && !unzoomedDisplay) ? hybridData : null;
+        long timestamp = System.currentTimeMillis();
+        List<HybridBatteryData> reuseForValues = null;
+        if (!zoomedDisplay && !unzoomedDisplay && !hybridData.isEmpty()) {
+            long cutoffTime = timestamp - (displayHours * 3600000L);
+            // Exclude leading pre-window point so widget rate matches notification rate
+            reuseForValues = (hybridData.get(0).getTimestamp() < cutoffTime)
+                    ? hybridData.subList(1, hybridData.size())
+                    : hybridData;
+        }
         Map<String, String> values = BatteryUtils.calculateValues(context, true, reuseForValues);
 
         float density = context.getResources().getDisplayMetrics().density;
-        long timestamp = System.currentTimeMillis();
 
         for (int appWidgetId : appWidgetIds) {
             updateSingleWidget(context, appWidgetManager, appWidgetId, hybridData, statusData,
@@ -274,7 +297,19 @@ public class BatteryWidgetProvider extends AppWidgetProvider {
         }
 
         if (needsUpdate) {
-            updateAllWidgetsAsync(context, 0);
+            final Context appContext = context.getApplicationContext();
+            final PendingResult pendingResult = goAsync();
+            BackgroundExecutor.runRender(() -> {
+                try {
+                    AppWidgetManager appWidgetManager = AppWidgetManager.getInstance(appContext);
+                    int[] appWidgetIds = appWidgetManager.getAppWidgetIds(
+                        new ComponentName(appContext, BatteryWidgetProvider.class)
+                    );
+                    updateWidgetsNow(appContext, appWidgetIds);
+                } finally {
+                    pendingResult.finish();
+                }
+            });
         }
     }
 

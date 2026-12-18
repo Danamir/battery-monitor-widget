@@ -55,6 +55,9 @@ public class PreciseBatteryDataManager {
 
         if (!dataPoints.isEmpty()) {
             PreciseBatteryData last = dataPoints.get(dataPoints.size() - 1);
+            if (timestamp < last.getTimestamp()) {
+                timestamp = last.getTimestamp();
+            }
             long timeSinceLast = timestamp - last.getTimestamp();
             if (timeSinceLast < MIN_IDENTICAL_INTERVAL_MS
                     && last.isCharging() == isCharging
@@ -203,19 +206,15 @@ public class PreciseBatteryDataManager {
 
     public synchronized void clearOldData(int hours) {
         long cutoffTime = System.currentTimeMillis() - (hours * 3600000L);
-        int size = dataPoints.size();
-        int low = 0;
-        int high = size;
-        while (low < high) {
-            int mid = (low + high) >>> 1;
-            if (dataPoints.get(mid).getTimestamp() < cutoffTime) {
-                low = mid + 1;
-            } else {
-                high = mid;
+        ArrayList<PreciseBatteryData> filteredData = new ArrayList<>();
+        for (int i = 0, n = dataPoints.size(); i < n; i++) {
+            PreciseBatteryData data = dataPoints.get(i);
+            if (data.getTimestamp() >= cutoffTime) {
+                filteredData.add(data);
             }
         }
-        if (low > 0) {
-            dataPoints.subList(0, low).clear();
+        if (filteredData.size() != dataPoints.size()) {
+            dataPoints = filteredData;
             scheduleSave(true);
         }
     }

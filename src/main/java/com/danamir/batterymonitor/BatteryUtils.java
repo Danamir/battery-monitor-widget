@@ -678,11 +678,6 @@ public class BatteryUtils {
         return returnTime;
     }
 
-    private static final ThreadLocal<SimpleDateFormat> TIME_FORMAT =
-        ThreadLocal.withInitial(() -> new SimpleDateFormat("H:mm", Locale.getDefault()));
-    private static final ThreadLocal<SimpleDateFormat> DAY_FORMAT =
-        ThreadLocal.withInitial(() -> new SimpleDateFormat("EEE", Locale.getDefault()));
-
     /**
      * Format duration end time to a human-readable string showing time of day.
      *
@@ -702,7 +697,8 @@ public class BatteryUtils {
             endTime = getRoundedTime(hours, endTime);
         }
 
-        SimpleDateFormat timeFormat = TIME_FORMAT.get();
+        // Create per-call so time zone and locale changes are always picked up immediately
+        SimpleDateFormat timeFormat = new SimpleDateFormat("H:mm", Locale.getDefault());
 
         // Check if the end time falls on the same day
         boolean isSameDay = nowYear == endTime.get(Calendar.YEAR)
@@ -711,7 +707,7 @@ public class BatteryUtils {
         if (isSameDay || hours < 12.0f || (hours < 18.0f && endTime.get(Calendar.HOUR_OF_DAY) <= 6)) {
             return timeFormat.format(endTime.getTime());
         } else {
-            SimpleDateFormat dayFormat = DAY_FORMAT.get();
+            SimpleDateFormat dayFormat = new SimpleDateFormat("EEE", Locale.getDefault());
             return dayFormat.format(endTime.getTime()) + " at " + timeFormat.format(endTime.getTime());
         }
     }

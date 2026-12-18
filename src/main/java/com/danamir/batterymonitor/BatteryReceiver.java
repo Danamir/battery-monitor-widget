@@ -121,9 +121,11 @@ public class BatteryReceiver extends BroadcastReceiver {
         }
 
         if (Intent.ACTION_SCREEN_ON.equals(action)) {
-            updateCurrentBatteryStatus(context);
+            boolean dataChanged = updateCurrentBatteryStatus(context);
             BatteryMonitorService.onScreenInteractiveChanged(true);
-            BatteryWidgetProvider.updateAllWidgetsAsync(context, 0);
+            if (BatteryWidgetProvider.consumeWidgetsDirty() || dataChanged) {
+                BatteryWidgetProvider.updateAllWidgetsAsync(context, 0);
+            }
             BatteryMonitorService.refreshNotificationIfRunning();
             return;
         }

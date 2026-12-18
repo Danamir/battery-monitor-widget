@@ -21,12 +21,10 @@ public class EventLogManager {
     private static volatile EventLogManager instance;
     private final Context context;
     private final ArrayList<String> eventLog;
-    private final SimpleDateFormat dateFormat;
     private final Date reusableDate = new Date();
 
     private EventLogManager(Context context) {
         this.context = context.getApplicationContext();
-        this.dateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault());
         this.eventLog = loadEventLog();
     }
 
@@ -46,7 +44,7 @@ public class EventLogManager {
 
     public synchronized void logEvent(String message) {
         reusableDate.setTime(System.currentTimeMillis());
-        String timestamp = dateFormat.format(reusableDate);
+        String timestamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(reusableDate);
         String logEntry = timestamp + " - " + message;
         Log.i("BatteryMonitorService", logEntry);
 
