@@ -11,6 +11,27 @@ import java.util.List;
 
 public class SettingsActivity extends AppCompatActivity {
 
+    static boolean isInternalDataKey(String key) {
+        if (key == null) return true;
+        switch (key) {
+            case "battery_data":
+            case "precise_battery_data":
+            case "status_data":
+            case "battery_event_log":
+            case "capacity_samples":
+            case "smoothed_capacity":
+            case "last_system_percent":
+            case "total_charge_time":
+            case "total_discharge_time":
+            case "mean_charge_rate":
+            case "mean_discharge_rate":
+            case "recent_colors":
+                return true;
+            default:
+                return false;
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -64,19 +85,27 @@ public class SettingsActivity extends AppCompatActivity {
 
             // Register a global preference change listener for immediate updates
             preferenceChangeListener = (sharedPreferences, key) -> {
-                List<String> ignoredKeys = List.of("ignored_pref_key_example");
-                if (ignoredKeys.contains(key)) {
+                if (isInternalDataKey(key) || "ignored_pref_key_example".equals(key)) {
                     return;
                 }
-                BatteryWidgetProvider.updateAllWidgets(getContext());
+                android.content.Context ctx = getContext();
+                if (ctx == null) {
+                    return;
+                }
+                BatteryWidgetProvider.updateAllWidgetsAsync(ctx, 75);
                 if ("main_color".equals(key) || "text_color".equals(key) || "text_color_long_term".equals(key) || "grid_color".equals(key)) {
-                    updateColorPreview();
+                    updateColorPreview(key);
                 }
                 // Update notification for relevant settings
                 if ("low_target_percent".equals(key) || "high_target_percent".equals(key) || "display_length_hours".equals(key)
-                    || "usage_calculation_time".equals(key) || "rounded_time_estimates".equals(key) || "estimation_source".equals(key)) {
-                    Intent serviceIntent = new Intent(getContext(), BatteryMonitorService.class);
-                    getContext().startService(serviceIntent);
+                    || "usage_calculation_time".equals(key) || "rounded_time_estimates".equals(key) || "estimation_source".equals(key)
+                    || "use_precise_battery".equals(key)) {
+                    if (BatteryMonitorService.isRunning()) {
+                        BatteryMonitorService.refreshNotificationIfRunning();
+                    } else {
+                        Intent serviceIntent = new Intent(ctx, BatteryMonitorService.class);
+                        ctx.startService(serviceIntent);
+                    }
                 }
             };
             prefs.registerOnSharedPreferenceChangeListener(preferenceChangeListener);
@@ -185,32 +214,10 @@ public class SettingsActivity extends AppCompatActivity {
             // Summary is now displayed from XML, no need to set it dynamically
         }
 
-        private void updateColorPreview() {
-            // Update all color preferences
-            androidx.preference.Preference mainColorPref = findPreference("main_color");
-            androidx.preference.Preference textColorPref = findPreference("text_color");
-            androidx.preference.Preference textColorLongTermPref = findPreference("text_color_long_term");
-            androidx.preference.Preference gridColorPref = findPreference("grid_color");
-
-            if (mainColorPref != null) {
-                getPreferenceScreen().removePreference(mainColorPref);
-                getPreferenceScreen().addPreference(mainColorPref);
-                updateColorPreferenceSummary(mainColorPref, "main_color");
-            }
-            if (textColorPref != null) {
-                getPreferenceScreen().removePreference(textColorPref);
-                getPreferenceScreen().addPreference(textColorPref);
-                updateColorPreferenceSummary(textColorPref, "text_color");
-            }
-            if (textColorLongTermPref != null) {
-                getPreferenceScreen().removePreference(textColorLongTermPref);
-                getPreferenceScreen().addPreference(textColorLongTermPref);
-                updateColorPreferenceSummary(textColorLongTermPref, "text_color_long_term");
-            }
-            if (gridColorPref != null) {
-                getPreferenceScreen().removePreference(gridColorPref);
-                getPreferenceScreen().addPreference(gridColorPref);
-                updateColorPreferenceSummary(gridColorPref, "grid_color");
+        private void updateColorPreview(String changedKey) {
+            androidx.preference.Preference pref = findPreference(changedKey);
+            if (pref instanceof ColorPreference) {
+                ((ColorPreference) pref).refreshPreview();
             }
         }
 
@@ -314,19 +321,29 @@ public class SettingsActivity extends AppCompatActivity {
                         
                         // Save data that should be preserved
                         String batteryData = prefs.getString("battery_data", "[]");
+                        String preciseBatteryData = prefs.getString("precise_battery_data", "[]");
+                        String statusData = prefs.getString("status_data", "[]");
                         String eventLog = prefs.getString("battery_event_log", "[]");
+                        String capacitySamples = prefs.getString("capacity_samples", "[]");
+                        long smoothedCapacity = prefs.getLong("smoothed_capacity", Double.doubleToRawLongBits(-1.0));
+                        int lastSystemPercent = prefs.getInt("last_system_percent", -1);
                         long totalChargeTime = prefs.getLong("total_charge_time", 0);
                         long totalDischargeTime = prefs.getLong("total_discharge_time", 0);
                         long meanChargeRate = prefs.getLong("mean_charge_rate", 0);
                         long meanDischargeRate = prefs.getLong("mean_discharge_rate", 0);
-                        
+
                         // Clear all preferences
                         android.content.SharedPreferences.Editor editor = prefs.edit();
                         editor.clear();
-                        
+
                         // Restore preserved data
                         editor.putString("battery_data", batteryData);
+                        editor.putString("precise_battery_data", preciseBatteryData);
+                        editor.putString("status_data", statusData);
                         editor.putString("battery_event_log", eventLog);
+                        editor.putString("capacity_samples", capacitySamples);
+                        editor.putLong("smoothed_capacity", smoothedCapacity);
+                        editor.putInt("last_system_percent", lastSystemPercent);
                         editor.putLong("total_charge_time", totalChargeTime);
                         editor.putLong("total_discharge_time", totalDischargeTime);
                         editor.putLong("mean_charge_rate", meanChargeRate);
@@ -347,8 +364,7 @@ public class SettingsActivity extends AppCompatActivity {
         @Override
         public void onDestroy() {
             super.onDestroy();
-            // Unregister listener to prevent memory leaks
-            if (preferenceChangeListener != null) {
+            if (preferenceChangeListener != null && getContext() != null) {
                 android.content.SharedPreferences prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(getContext());
                 prefs.unregisterOnSharedPreferenceChangeListener(preferenceChangeListener);
             }

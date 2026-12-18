@@ -26,7 +26,14 @@ public class DisplaySettings extends PreferenceFragmentCompat {
 
         // Register a global preference change listener for immediate updates
         preferenceChangeListener = (sharedPreferences, key) -> {
-            BatteryWidgetProvider.updateAllWidgets(getContext());
+            if (SettingsActivity.isInternalDataKey(key)) {
+                return;
+            }
+            android.content.Context ctx = getContext();
+            if (ctx == null) {
+                return;
+            }
+            BatteryWidgetProvider.updateAllWidgetsAsync(ctx, 75);
             if ("main_color".equals(key) || "text_color".equals(key) || "text_color_long_term".equals(key) || "grid_color".equals(key) ||
                 "graph_line_color".equals(key) || "graph_fill_color".equals(key) ||
                 "graph_night_fill_color".equals(key) || "night_start".equals(key) || "night_end".equals(key) ||
@@ -34,7 +41,7 @@ public class DisplaySettings extends PreferenceFragmentCompat {
                 "battery_critical_color".equals(key) || "user_present_color".equals(key) ||
                 "battery_low_level".equals(key) || "battery_critical_level".equals(key) ||
                 "battery_blend_value".equals(key)) {
-                updateColorPreview();
+                updateColorPreview(key);
             }
         };
         prefs.registerOnSharedPreferenceChangeListener(preferenceChangeListener);
@@ -125,68 +132,10 @@ public class DisplaySettings extends PreferenceFragmentCompat {
         // Summary is now displayed from XML, no need to set it dynamically
     }
 
-    private void updateColorPreview() {
-        // Update all color preferences
-        androidx.preference.Preference mainColorPref = findPreference("main_color");
-        androidx.preference.Preference textColorPref = findPreference("text_color");
-        androidx.preference.Preference gridColorPref = findPreference("grid_color");
-        androidx.preference.Preference graphLineColorPref = findPreference("graph_line_color");
-        androidx.preference.Preference graphFillColorPref = findPreference("graph_fill_color");
-        androidx.preference.Preference graphNightFillColorPref = findPreference("graph_night_fill_color");
-        androidx.preference.Preference chargingLineColorPref = findPreference("charging_line_color");
-        androidx.preference.Preference batteryLowColorPref = findPreference("battery_low_color");
-        androidx.preference.Preference batteryCriticalColorPref = findPreference("battery_critical_color");
-        androidx.preference.Preference userPresentColorPref = findPreference("user_present_color");
-
-        if (mainColorPref != null) {
-            getPreferenceScreen().removePreference(mainColorPref);
-            getPreferenceScreen().addPreference(mainColorPref);
-            updateColorPreferenceSummary(mainColorPref, "main_color");
-        }
-        if (textColorPref != null) {
-            getPreferenceScreen().removePreference(textColorPref);
-            getPreferenceScreen().addPreference(textColorPref);
-            updateColorPreferenceSummary(textColorPref, "text_color");
-        }
-        if (gridColorPref != null) {
-            getPreferenceScreen().removePreference(gridColorPref);
-            getPreferenceScreen().addPreference(gridColorPref);
-            updateColorPreferenceSummary(gridColorPref, "grid_color");
-        }
-        if (graphLineColorPref != null) {
-            getPreferenceScreen().removePreference(graphLineColorPref);
-            getPreferenceScreen().addPreference(graphLineColorPref);
-            updateColorPreferenceSummary(graphLineColorPref, "graph_line_color");
-        }
-        if (graphFillColorPref != null) {
-            getPreferenceScreen().removePreference(graphFillColorPref);
-            getPreferenceScreen().addPreference(graphFillColorPref);
-            updateColorPreferenceSummary(graphFillColorPref, "graph_fill_color");
-        }
-        if (graphNightFillColorPref != null) {
-            getPreferenceScreen().removePreference(graphNightFillColorPref);
-            getPreferenceScreen().addPreference(graphNightFillColorPref);
-            updateColorPreferenceSummary(graphNightFillColorPref, "graph_night_fill_color");
-        }
-        if (chargingLineColorPref != null) {
-            getPreferenceScreen().removePreference(chargingLineColorPref);
-            getPreferenceScreen().addPreference(chargingLineColorPref);
-            updateColorPreferenceSummary(chargingLineColorPref, "charging_line_color");
-        }
-        if (batteryLowColorPref != null) {
-            getPreferenceScreen().removePreference(batteryLowColorPref);
-            getPreferenceScreen().addPreference(batteryLowColorPref);
-            updateColorPreferenceSummary(batteryLowColorPref, "battery_low_color");
-        }
-        if (batteryCriticalColorPref != null) {
-            getPreferenceScreen().removePreference(batteryCriticalColorPref);
-            getPreferenceScreen().addPreference(batteryCriticalColorPref);
-            updateColorPreferenceSummary(batteryCriticalColorPref, "battery_critical_color");
-        }
-        if (userPresentColorPref != null) {
-            getPreferenceScreen().removePreference(userPresentColorPref);
-            getPreferenceScreen().addPreference(userPresentColorPref);
-            updateColorPreferenceSummary(userPresentColorPref, "user_present_color");
+    private void updateColorPreview(String changedKey) {
+        androidx.preference.Preference pref = findPreference(changedKey);
+        if (pref instanceof ColorPreference) {
+            ((ColorPreference) pref).refreshPreview();
         }
     }
 
@@ -197,8 +146,7 @@ public class DisplaySettings extends PreferenceFragmentCompat {
     @Override
     public void onDestroy() {
         super.onDestroy();
-        // Unregister listener to prevent memory leaks
-        if (preferenceChangeListener != null) {
+        if (preferenceChangeListener != null && getContext() != null) {
             android.content.SharedPreferences prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(getContext());
             prefs.unregisterOnSharedPreferenceChangeListener(preferenceChangeListener);
         }

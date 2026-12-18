@@ -19,7 +19,10 @@ public class BatteryTextPreference extends PreferenceFragmentCompat {
 
         // Register a global preference change listener for immediate updates
         preferenceChangeListener = (sharedPreferences, key) -> {
-            BatteryWidgetProvider.updateAllWidgets(getContext());
+            if (SettingsActivity.isInternalDataKey(key) || getContext() == null) {
+                return;
+            }
+            BatteryWidgetProvider.updateAllWidgetsAsync(getContext(), 75);
         };
         prefs.registerOnSharedPreferenceChangeListener(preferenceChangeListener);
     }
@@ -27,8 +30,7 @@ public class BatteryTextPreference extends PreferenceFragmentCompat {
     @Override
     public void onDestroy() {
         super.onDestroy();
-        // Unregister listener to prevent memory leaks
-        if (preferenceChangeListener != null) {
+        if (preferenceChangeListener != null && getContext() != null) {
             android.content.SharedPreferences prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(getContext());
             prefs.unregisterOnSharedPreferenceChangeListener(preferenceChangeListener);
         }

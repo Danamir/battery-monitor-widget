@@ -14,6 +14,7 @@ import androidx.preference.PreferenceViewHolder;
 
 public class ColorPreference extends Preference {
 
+    private static Bitmap cachedCheckerBitmap;
     private int mDefaultValue = 0x80000000;
 
     public ColorPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
@@ -68,26 +69,32 @@ public class ColorPreference extends Preference {
         }
     }
 
+    public void refreshPreview() {
+        notifyChanged();
+    }
+
     private Drawable createCheckerPatternSmall() {
-        int tileSize = 10; // Smaller tiles for the icon
-        int patternSize = tileSize * 2;
-        Bitmap bitmap = Bitmap.createBitmap(patternSize, patternSize, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bitmap);
+        if (cachedCheckerBitmap == null || cachedCheckerBitmap.isRecycled()) {
+            int tileSize = 10;
+            int patternSize = tileSize * 2;
+            Bitmap bitmap = Bitmap.createBitmap(patternSize, patternSize, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bitmap);
 
-        Paint lightPaint = new Paint();
-        lightPaint.setColor(0xFFCCCCCC);
-        lightPaint.setStyle(Paint.Style.FILL);
+            Paint paint = new Paint();
+            paint.setStyle(Paint.Style.FILL);
 
-        Paint darkPaint = new Paint();
-        darkPaint.setColor(0xFF999999);
-        darkPaint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xFFCCCCCC);
+            canvas.drawRect(0, 0, tileSize, tileSize, paint);
+            canvas.drawRect(tileSize, tileSize, patternSize, patternSize, paint);
 
-        canvas.drawRect(0, 0, tileSize, tileSize, lightPaint);
-        canvas.drawRect(tileSize, 0, patternSize, tileSize, darkPaint);
-        canvas.drawRect(0, tileSize, tileSize, patternSize, darkPaint);
-        canvas.drawRect(tileSize, tileSize, patternSize, patternSize, lightPaint);
+            paint.setColor(0xFF999999);
+            canvas.drawRect(tileSize, 0, patternSize, tileSize, paint);
+            canvas.drawRect(0, tileSize, tileSize, patternSize, paint);
 
-        BitmapDrawable drawable = new BitmapDrawable(getContext().getResources(), bitmap);
+            cachedCheckerBitmap = bitmap;
+        }
+
+        BitmapDrawable drawable = new BitmapDrawable(getContext().getResources(), cachedCheckerBitmap);
         drawable.setTileModeXY(android.graphics.Shader.TileMode.REPEAT, android.graphics.Shader.TileMode.REPEAT);
         return drawable;
     }

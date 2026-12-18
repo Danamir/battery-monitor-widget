@@ -5,174 +5,156 @@ import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.PowerManager;
+import android.util.Log;
+import androidx.preference.PreferenceManager;
 
 public class BatteryReceiver extends BroadcastReceiver {
+    private static final String TAG = "BatteryReceiver";
 
     /**
-     * Query and update current battery status to ensure fresh data.
-     * @param context The application context
-     * @return int array with [batteryPct, isCharging ? 1 : 0] or null if failed
+     * Records battery state from an ACTION_BATTERY_CHANGED intent into the data managers.
+     *
+     * @return true if either standard or precise battery data was updated
      */
-    private int[] updateCurrentBatteryStatus(Context context) {
-        android.content.IntentFilter batteryFilter = new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED);
-        Intent batteryIntent = context.registerReceiver(null, batteryFilter);
+    static boolean recordBatteryFromIntent(Context context, Intent batteryIntent) {
+        if (batteryIntent == null) {
+            return false;
+        }
+        int level = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        int scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+        int status = batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
 
-        if (batteryIntent != null) {
-            int level = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-            int scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
-            int status = batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        boolean isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                             status == BatteryManager.BATTERY_STATUS_FULL;
 
-            boolean isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                               status == BatteryManager.BATTERY_STATUS_FULL;
+        if (level < 0 || scale <= 0) {
+            return false;
+        }
 
-            if (level >= 0 && scale > 0) {
-                int batteryPct = (int) ((level / (float) scale) * 100);
+        int batteryPct = (int) ((level / (float) scale) * 100);
+        boolean changed = BatteryDataManager.getInstance(context).addDataPoint(batteryPct, isCharging);
 
-                // Update battery data with current status
-                BatteryDataManager dataManager = BatteryDataManager.getInstance(context);
-                dataManager.addDataPoint(batteryPct, isCharging);
-
-                // Additionally update precise battery data if enabled
-                android.content.SharedPreferences prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(context);
-                if (prefs.getBoolean("use_precise_battery", false)) {
-                    PreciseBatteryCalculator calculator = new PreciseBatteryCalculator();
-                    float preciseLevel = (float) calculator.getCalibratedBatteryPercentage(context);
-                    PreciseBatteryDataManager.getInstance(context).addDataPoint(preciseLevel, isCharging);
-                }
-
-                return new int[]{batteryPct, isCharging ? 1 : 0};
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        if (prefs.getBoolean("use_precise_battery", false)) {
+            PreciseBatteryCalculator calculator = PreciseBatteryCalculator.getInstance(context);
+            float preciseLevel = (float) calculator.getCalibratedBatteryPercentage(context);
+            if (PreciseBatteryDataManager.getInstance(context).addDataPoint(preciseLevel, isCharging)) {
+                changed = true;
             }
         }
-        return null;
+
+        return changed;
+    }
+
+    private static boolean updateCurrentBatteryStatus(Context context) {
+        Intent batteryIntent = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        return recordBatteryFromIntent(context, batteryIntent);
+    }
+
+    private static boolean isScreenInteractive(Context context) {
+        PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        return pm == null || pm.isInteractive();
+    }
+
+    private static void ensureServiceOrRefreshNotification(Context context) {
+        if (BatteryMonitorService.isRunning()) {
+            BatteryMonitorService.refreshNotificationIfRunning();
+            return;
+        }
+
+        AppWidgetManager appWidgetManager = AppWidgetManager.getInstance(context);
+        int[] appWidgetIds = appWidgetManager.getAppWidgetIds(
+            new ComponentName(context, BatteryWidgetProvider.class)
+        );
+        if (appWidgetIds != null && appWidgetIds.length > 0) {
+            startMonitorService(context);
+        }
+    }
+
+    private static void startMonitorService(Context context) {
+        Intent serviceIntent = new Intent(context, BatteryMonitorService.class);
+        try {
+            context.startForegroundService(serviceIntent);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to start BatteryMonitorService", e);
+        }
     }
 
     @Override
     public void onReceive(Context context, Intent intent) {
         String action = intent.getAction();
+        if (action == null) {
+            return;
+        }
 
         if (Intent.ACTION_CONFIGURATION_CHANGED.equals(action)) {
-            // Configuration changed (e.g., orientation change) - update widgets
-            BatteryWidgetProvider.updateAllWidgets(context);
+            if (isScreenInteractive(context)) {
+                BatteryWidgetProvider.updateAllWidgetsAsync(context, 0);
+            } else {
+                BatteryWidgetProvider.markWidgetsDirty();
+            }
             return;
         }
 
         if (Intent.ACTION_USER_PRESENT.equals(action)) {
-            // User unlocked device - start user_present status
-            StatusManager statusManager = StatusManager.getInstance(context);
-            statusManager.startStatus("user_present", System.currentTimeMillis());
+            StatusManager.getInstance(context).startStatus("user_present", System.currentTimeMillis());
+            EventLogManager.getInstance(context).logEvent("Device unlocked");
 
-            // Log unlock event
-            EventLogManager eventLogManager = EventLogManager.getInstance(context);
-            eventLogManager.logEvent("Device unlocked");
-
-            // Query current battery status to ensure fresh data - use unified source
-            int[] batteryData = updateCurrentBatteryStatus(context);
-
-            BatteryWidgetProvider.updateAllWidgets(context);
-
-            // Update notification with the same battery data used for widgets
-            if (batteryData != null) {
-                Intent serviceIntent = new Intent(context, BatteryMonitorService.class);
-                serviceIntent.putExtra("battery_level", batteryData[0]);
-                serviceIntent.putExtra("charging", batteryData[1] == 1);
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        context.startForegroundService(serviceIntent);
-                    } else {
-                        context.startService(serviceIntent);
-                    }
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
-            }
+            updateCurrentBatteryStatus(context);
+            BatteryMonitorService.onScreenInteractiveChanged(true);
+            BatteryWidgetProvider.updateAllWidgetsAsync(context, 0);
+            ensureServiceOrRefreshNotification(context);
             return;
         }
 
         if (Intent.ACTION_SCREEN_OFF.equals(action)) {
-            // Screen turned off - end user_present status
-            StatusManager statusManager = StatusManager.getInstance(context);
-            statusManager.endStatus("user_present", System.currentTimeMillis());
-            BatteryWidgetProvider.updateAllWidgets(context);
+            StatusManager.getInstance(context).endStatus("user_present", System.currentTimeMillis());
+            BatteryMonitorService.onScreenInteractiveChanged(false);
+            // Screen is now off — mark widgets dirty instead of rendering an invisible bitmap
+            BatteryWidgetProvider.markWidgetsDirty();
             return;
         }
 
         if (Intent.ACTION_SCREEN_ON.equals(action)) {
-            // Screen turned on - query current battery status for fresh data
             updateCurrentBatteryStatus(context);
-
-            // Update widgets to show latest data
-            BatteryWidgetProvider.updateAllWidgets(context);
+            BatteryMonitorService.onScreenInteractiveChanged(true);
+            BatteryWidgetProvider.updateAllWidgetsAsync(context, 0);
+            BatteryMonitorService.refreshNotificationIfRunning();
             return;
         }
 
         if (Intent.ACTION_BATTERY_CHANGED.equals(action)) {
-            int level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-            int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
-            int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-
-            boolean isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                               status == BatteryManager.BATTERY_STATUS_FULL;
-
-            if (level >= 0 && scale > 0) {
-                int batteryPct = (int) ((level / (float) scale) * 100);
-
-                // Store the battery data
-                BatteryDataManager dataManager = BatteryDataManager.getInstance(context);
-                dataManager.addDataPoint(batteryPct, isCharging);
-
-                // Additionally update precise battery data if enabled
-                android.content.SharedPreferences prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(context);
-                if (prefs.getBoolean("use_precise_battery", false)) {
-                    PreciseBatteryCalculator calculator = new PreciseBatteryCalculator();
-                    float preciseLevel = (float) calculator.getCalibratedBatteryPercentage(context);
-                    PreciseBatteryDataManager.getInstance(context).addDataPoint(preciseLevel, isCharging);
+            boolean dataChanged = recordBatteryFromIntent(context, intent);
+            if (!dataChanged) {
+                // Only start service if not yet running and widgets exist
+                if (!BatteryMonitorService.isRunning()) {
+                    ensureServiceOrRefreshNotification(context);
                 }
-
-                // Update all widgets
-                BatteryWidgetProvider.updateAllWidgets(context);
-
-                // Start service if widgets are active (only on first battery change)
-                AppWidgetManager appWidgetManager = AppWidgetManager.getInstance(context);
-                int[] appWidgetIds = appWidgetManager.getAppWidgetIds(
-                    new ComponentName(context, BatteryWidgetProvider.class)
-                );
-
-                if (appWidgetIds != null && appWidgetIds.length > 0) {
-                    Intent serviceIntent = new Intent(context, BatteryMonitorService.class);
-                    serviceIntent.putExtra("battery_level", batteryPct);
-                    serviceIntent.putExtra("charging", isCharging);
-                    try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            context.startForegroundService(serviceIntent);
-                        } else {
-                            context.startService(serviceIntent);
-                        }
-                    } catch (Exception e) {
-                        // Service start failed, will rely on periodic widget updates
-                        e.printStackTrace();
-                    }
-                }
+                return;
             }
-        } else if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
-            // Check if widgets are active before starting service
+
+            if (isScreenInteractive(context)) {
+                BatteryWidgetProvider.updateAllWidgetsAsync(context, 0);
+            } else {
+                BatteryWidgetProvider.markWidgetsDirty();
+            }
+
+            ensureServiceOrRefreshNotification(context);
+            return;
+        }
+
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action)) {
             AppWidgetManager appWidgetManager = AppWidgetManager.getInstance(context);
             int[] appWidgetIds = appWidgetManager.getAppWidgetIds(
                 new ComponentName(context, BatteryWidgetProvider.class)
             );
-
             if (appWidgetIds != null && appWidgetIds.length > 0) {
-                Intent serviceIntent = new Intent(context, BatteryMonitorService.class);
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        context.startForegroundService(serviceIntent);
-                    } else {
-                        context.startService(serviceIntent);
-                    }
-                } catch (Exception e) {
-                    e.printStackTrace();
-                }
+                startMonitorService(context);
             }
         }
     }

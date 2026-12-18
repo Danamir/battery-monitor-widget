@@ -38,7 +38,7 @@ public class BatteryUtils {
 
         // Track spans to apply
         java.util.List<SpanInfo> spans = new java.util.ArrayList<>();
-        java.util.Stack<TagInfo> tagStack = new java.util.Stack<>();
+        java.util.ArrayDeque<TagInfo> tagStack = new java.util.ArrayDeque<>();
 
         while (i < text.length()) {
             if (text.charAt(i) == '<') {
@@ -296,7 +296,7 @@ public class BatteryUtils {
                 startPoint = point;
                 // Check if we've reached maxDuration
                 long currentTimeDiff = endPoint.getTimestamp() - startPoint.getTimestamp();
-                if (maxDuration != null && currentTimeDiff >= maxDuration * 60 * 1000) {
+                if (maxDuration != null && currentTimeDiff >= maxDuration * 60000L) {
                     break;
                 }
             } else if (endPoint != null && point.isCharging() != isChargingPeriod) {
@@ -323,7 +323,7 @@ public class BatteryUtils {
         }
 
         // Need at least that many minutes of data for reasonable calculation
-        if (timeDiffMs < minDuration * 60 * 1000 || levelDiff <= 0) {
+        if (timeDiffMs < minDuration * 60000L || levelDiff <= 0) {
             return null;
         }
 
@@ -370,7 +370,7 @@ public class BatteryUtils {
                 startPoint = point;
                 // Check if we've reached maxDuration
                 long currentTimeDiff = endPoint.getTimestamp() - startPoint.getTimestamp();
-                if (maxDuration != null && currentTimeDiff >= maxDuration * 60 * 1000) {
+                if (maxDuration != null && currentTimeDiff >= maxDuration * 60000L) {
                     break;
                 }
             } else if (endPoint != null && point.isCharging() != isChargingPeriod) {
@@ -414,7 +414,7 @@ public class BatteryUtils {
         }
 
         // Need at least that many minutes of data for reasonable calculation
-        if (timeDiffMs < minDuration * 60 * 1000 || levelDiff <= 0) {
+        if (timeDiffMs < minDuration * 60000L || levelDiff <= 0) {
             return null;
         }
 
@@ -449,57 +449,58 @@ public class BatteryUtils {
 
         BatteryData maxChargePoint = null;
         int maxChargeLevel = 0;
+        int maxChargeIndex = -1;
         BatteryData targetChargePoint = null;
-        
+        int targetChargeIndex = -1;
+
         // Find the nearest charge >= targetCharge, or the max charge level
         for (int i = dataPoints.size() - 1; i >= 0; i--) {
             BatteryData point = dataPoints.get(i);
-            
+
             // Track the maximum charge level found
             if (point.getLevel() > maxChargeLevel) {
                 maxChargeLevel = point.getLevel();
                 maxChargePoint = point;
+                maxChargeIndex = i;
             }
-            
+
             // Look for a charging period that reached or exceeded target charge
             if (point.isCharging() && point.getLevel() >= targetCharge) {
                 targetChargePoint = point;
+                targetChargeIndex = i;
                 break;
             }
         }
-        
+
         // Use targetChargePoint if found, otherwise use maxChargePoint
         BatteryData startPoint = (targetChargePoint != null) ? targetChargePoint : maxChargePoint;
-        
-        if (startPoint == null) {
+        int startIndex = (targetChargePoint != null) ? targetChargeIndex : maxChargeIndex;
+
+        if (startPoint == null || startIndex < 0) {
             return null;
         }
-        
+
         // Calculate base time and level differences
         long timeDiffMs = lastPoint.getTimestamp() - startPoint.getTimestamp();
         int levelDiff = startPoint.getLevel() - lastPoint.getLevel();
-        
+
         // Check minimum duration requirement
-        if (timeDiffMs < minDuration * 60 * 1000) {
+        if (timeDiffMs < minDuration * 60000L) {
             return null;
         }
-        
+
         // Find and subtract any charging periods between startPoint and lastPoint
         int chargeGained = 0;
         long chargeTimeDuration = 0;
-        
-        for (int i = 0; i < dataPoints.size() - 1; i++) {
+
+        for (int i = startIndex; i < dataPoints.size() - 1; i++) {
             BatteryData current = dataPoints.get(i);
             BatteryData next = dataPoints.get(i + 1);
-            
-            // Only consider data points between startPoint and lastPoint
-            if (current.getTimestamp() < startPoint.getTimestamp()) {
-                continue;
-            }
+
             if (current.getTimestamp() > lastPoint.getTimestamp()) {
                 break;
             }
-            
+
             // If this is a charging period (and it didn't reach target charge)
             if (current.isCharging() && next.getLevel() < targetCharge) {
                 int levelIncrease = next.getLevel() - current.getLevel();
@@ -677,6 +678,11 @@ public class BatteryUtils {
         return returnTime;
     }
 
+    private static final ThreadLocal<SimpleDateFormat> TIME_FORMAT =
+        ThreadLocal.withInitial(() -> new SimpleDateFormat("H:mm", Locale.getDefault()));
+    private static final ThreadLocal<SimpleDateFormat> DAY_FORMAT =
+        ThreadLocal.withInitial(() -> new SimpleDateFormat("EEE", Locale.getDefault()));
+
     /**
      * Format duration end time to a human-readable string showing time of day.
      *
@@ -686,23 +692,26 @@ public class BatteryUtils {
      */
     public static String formatDurationEndTime(double hours, boolean rounded) {
         Calendar now = Calendar.getInstance();
-        Calendar endTime = Calendar.getInstance();
-        endTime.add(Calendar.MILLISECOND, (int) Math.round(hours * 3600000));
+        int nowYear = now.get(Calendar.YEAR);
+        int nowDay = now.get(Calendar.DAY_OF_YEAR);
+
+        Calendar endTime = now;
+        endTime.setTimeInMillis(now.getTimeInMillis() + Math.round(hours * 3600000.0));
 
         if (rounded) {
             endTime = getRoundedTime(hours, endTime);
         }
 
-        SimpleDateFormat timeFormat = new SimpleDateFormat("H:mm", Locale.getDefault());
+        SimpleDateFormat timeFormat = TIME_FORMAT.get();
 
         // Check if the end time falls on the same day
-        boolean isSameDay = now.get(Calendar.YEAR) == endTime.get(Calendar.YEAR)
-                && now.get(Calendar.DAY_OF_YEAR) == endTime.get(Calendar.DAY_OF_YEAR);
+        boolean isSameDay = nowYear == endTime.get(Calendar.YEAR)
+                && nowDay == endTime.get(Calendar.DAY_OF_YEAR);
 
         if (isSameDay || hours < 12.0f || (hours < 18.0f && endTime.get(Calendar.HOUR_OF_DAY) <= 6)) {
             return timeFormat.format(endTime.getTime());
         } else {
-            SimpleDateFormat dayFormat = new SimpleDateFormat("EEE", Locale.getDefault());
+            SimpleDateFormat dayFormat = DAY_FORMAT.get();
             return dayFormat.format(endTime.getTime()) + " at " + timeFormat.format(endTime.getTime());
         }
     }
@@ -715,7 +724,7 @@ public class BatteryUtils {
      * @return Map with keys: "usage_rate", "charging", "hours_to", "time_to"
      */
     public static Map<String, String> calculateValues(Context context) {
-        return calculateValues(context, false);
+        return calculateValues(context, false, null);
     }
 
     /**
@@ -727,7 +736,15 @@ public class BatteryUtils {
      * @return Map with keys: "usage_rate", "charging", "hours_to", "time_to"
      */
     public static Map<String, String> calculateValues(Context context, boolean includeLongTerm) {
-        Map<String, String> values = new HashMap<>();
+        return calculateValues(context, includeLongTerm, null);
+    }
+
+    /**
+     * Calculate battery usage values, optionally reusing preloaded hybrid data points
+     * to avoid redundant queries when rendering graphs.
+     */
+    public static Map<String, String> calculateValues(Context context, boolean includeLongTerm, List<HybridBatteryData> preloadedHybridData) {
+        Map<String, String> values = new HashMap<>(16);
 
         // Get preferences
         android.content.SharedPreferences prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(context);
@@ -738,11 +755,12 @@ public class BatteryUtils {
         int minDuration = Math.min(maxDuration, 10);
         boolean rounded = prefs.getBoolean("rounded_time_estimates", true);
         String estimationSource = prefs.getString("estimation_source", "all_time_stats");
-        values.put("calculation_duration", maxDuration+"m");
+        values.put("calculation_duration", maxDuration + "m");
 
-        // Get up-to-date data points - use hybrid data for short-term calculation
-        List<HybridBatteryData> hybridDataPoints =
-            PreciseBatteryDataManager.getHybridDataPoints(context, displayLengthHours, false);
+        // Reuse preloaded data when provided, otherwise query
+        List<HybridBatteryData> hybridDataPoints = (preloadedHybridData != null)
+            ? preloadedHybridData
+            : PreciseBatteryDataManager.getHybridDataPoints(context, displayLengthHours, false);
 
         if (hybridDataPoints == null || hybridDataPoints.isEmpty()) {
             // No data available

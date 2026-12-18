@@ -34,11 +34,13 @@ public class ZonesPreference extends PreferenceFragmentCompat {
 
         // Register a global preference change listener for immediate updates
         preferenceChangeListener = (sharedPreferences, key) -> {
-            // Check if a zone preference was changed
+            if (SettingsActivity.isInternalDataKey(key) || getContext() == null) {
+                return;
+            }
             if (isZoneKey(key)) {
                 ensureAtLeastOneOpenPreferences(sharedPreferences);
             }
-            BatteryWidgetProvider.updateAllWidgets(getContext());
+            BatteryWidgetProvider.updateAllWidgetsAsync(getContext(), 75);
         };
         prefs.registerOnSharedPreferenceChangeListener(preferenceChangeListener);
     }
@@ -86,8 +88,7 @@ public class ZonesPreference extends PreferenceFragmentCompat {
     @Override
     public void onDestroy() {
         super.onDestroy();
-        // Unregister listener to prevent memory leaks
-        if (preferenceChangeListener != null) {
+        if (preferenceChangeListener != null && getContext() != null) {
             android.content.SharedPreferences prefs = androidx.preference.PreferenceManager.getDefaultSharedPreferences(getContext());
             prefs.unregisterOnSharedPreferenceChangeListener(preferenceChangeListener);
         }

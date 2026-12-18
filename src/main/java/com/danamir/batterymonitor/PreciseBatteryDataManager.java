@@ -4,51 +4,74 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.util.JsonReader;
+import android.util.Log;
 import androidx.preference.PreferenceManager;
 
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
-
+import java.io.IOException;
+import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.List;
 
 public class PreciseBatteryDataManager {
-    private static final String PREF_PRECISE_BATTERY_DATA = "precise_battery_data";
+    private static final String TAG = "PreciseBatteryDataMgr";
+    private static final String IO_KEY = "precise_battery_data";
     private static final String COLUMN_DATA = "data";
+    private static final long SAVE_DEBOUNCE_MS = 3000L;
+    private static final long MIN_IDENTICAL_INTERVAL_MS = 15000L;
+    private static final float MIN_LEVEL_DELTA = 0.05f;
     private static final int MAX_DATA_POINTS = 10000;
-    private static PreciseBatteryDataManager instance;
-    private final SharedPreferences prefs;
+    private static volatile PreciseBatteryDataManager instance;
     private final Context context;
-    private List<PreciseBatteryData> dataPoints;
+    private ArrayList<PreciseBatteryData> dataPoints;
 
     private PreciseBatteryDataManager(Context context) {
         this.context = context.getApplicationContext();
-        prefs = PreferenceManager.getDefaultSharedPreferences(context);
         dataPoints = loadData();
     }
 
-    public static synchronized PreciseBatteryDataManager getInstance(Context context) {
-        if (instance == null) {
-            instance = new PreciseBatteryDataManager(context.getApplicationContext());
+    public static PreciseBatteryDataManager getInstance(Context context) {
+        PreciseBatteryDataManager local = instance;
+        if (local == null) {
+            synchronized (PreciseBatteryDataManager.class) {
+                local = instance;
+                if (local == null) {
+                    local = new PreciseBatteryDataManager(context.getApplicationContext());
+                    instance = local;
+                }
+            }
         }
-        return instance;
+        return local;
     }
 
     /**
-     * Add a precise battery data point. Always adds a new entry without deduplication.
+     * Add a precise battery data point, skipping rapid identical readings from
+     * noisy non-level battery broadcasts (voltage/temperature changes).
+     *
+     * @return true if a data point was added, false if skipped as duplicate
      */
-    public synchronized void addDataPoint(float preciseLevel, boolean isCharging) {
+    public synchronized boolean addDataPoint(float preciseLevel, boolean isCharging) {
         long timestamp = System.currentTimeMillis();
+
+        if (!dataPoints.isEmpty()) {
+            PreciseBatteryData last = dataPoints.get(dataPoints.size() - 1);
+            long timeSinceLast = timestamp - last.getTimestamp();
+            if (timeSinceLast < MIN_IDENTICAL_INTERVAL_MS
+                    && last.isCharging() == isCharging
+                    && Math.abs(preciseLevel - last.getPreciseLevel()) < MIN_LEVEL_DELTA) {
+                return false;
+            }
+        }
 
         dataPoints.add(new PreciseBatteryData(timestamp, preciseLevel, isCharging));
 
-        // Keep only recent data
+        // Trim oldest entries in-place without nested SubList wrappers
         if (dataPoints.size() > MAX_DATA_POINTS) {
-            dataPoints = dataPoints.subList(dataPoints.size() - MAX_DATA_POINTS, dataPoints.size());
+            dataPoints.subList(0, dataPoints.size() - MAX_DATA_POINTS).clear();
         }
 
-        saveData();
+        scheduleSave(false);
+        return true;
     }
 
     public synchronized List<PreciseBatteryData> getDataPoints(int hours) {
@@ -56,24 +79,33 @@ public class PreciseBatteryDataManager {
     }
 
     public synchronized List<PreciseBatteryData> getDataPoints(int hours, boolean getPreviousPoint) {
-        long cutoffTime = System.currentTimeMillis() - (hours * 60 * 60 * 1000L);
-        List<PreciseBatteryData> filteredData = new ArrayList<>();
+        int size = dataPoints.size();
+        if (size == 0) {
+            return new ArrayList<>();
+        }
 
-        PreciseBatteryData previousPoint = null;
+        long cutoffTime = System.currentTimeMillis() - (hours * 3600000L);
 
-        for (PreciseBatteryData data : dataPoints) {
-            if (data.getTimestamp() < cutoffTime) {
-                previousPoint = data;
-                continue;
+        // Binary search for the first index with timestamp >= cutoffTime
+        int low = 0;
+        int high = size;
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (dataPoints.get(mid).getTimestamp() < cutoffTime) {
+                low = mid + 1;
+            } else {
+                high = mid;
             }
+        }
 
-            // Add the previous point once when we find the first point in range
-            if (getPreviousPoint && previousPoint != null && filteredData.isEmpty()) {
-                filteredData.add(previousPoint);
-                previousPoint = null;
-            }
+        if (low >= size) {
+            return new ArrayList<>();
+        }
 
-            filteredData.add(data);
+        int startIdx = (getPreviousPoint && low > 0) ? low - 1 : low;
+        ArrayList<PreciseBatteryData> filteredData = new ArrayList<>(size - startIdx);
+        for (int i = startIdx; i < size; i++) {
+            filteredData.add(dataPoints.get(i));
         }
 
         return filteredData;
@@ -90,157 +122,172 @@ public class PreciseBatteryDataManager {
         return dataPoints.get(0).getTimestamp();
     }
 
-    private List<PreciseBatteryData> loadData() {
-        List<PreciseBatteryData> data = new ArrayList<>();
+    private ArrayList<PreciseBatteryData> loadData() {
+        ArrayList<PreciseBatteryData> data = new ArrayList<>();
 
-        try {
-            Cursor cursor = context.getContentResolver().query(
+        try (Cursor cursor = context.getContentResolver().query(
                 DataProvider.PRECISE_CONTENT_URI,
                 null, null, null, null
-            );
-
-            if (cursor != null) {
-                if (cursor.moveToFirst()) {
-                    int dataIndex = cursor.getColumnIndex(COLUMN_DATA);
-                    if (dataIndex != -1) {
-                        String jsonString = cursor.getString(dataIndex);
-                        if (jsonString != null && !jsonString.isEmpty()) {
-                            JSONArray jsonArray = new JSONArray(jsonString);
-                            for (int i = 0; i < jsonArray.length(); i++) {
-                                JSONObject obj = jsonArray.getJSONObject(i);
-                                data.add(new PreciseBatteryData(
-                                    obj.getLong("timestamp"),
-                                    (float) obj.getDouble("preciseLevel"),
-                                    obj.getBoolean("charging")
-                                ));
-                            }
-                        }
+        )) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int dataIndex = cursor.getColumnIndex(COLUMN_DATA);
+                if (dataIndex != -1) {
+                    String jsonString = cursor.getString(dataIndex);
+                    if (jsonString != null && jsonString.length() > 2) {
+                        parseJson(jsonString, data);
                     }
                 }
-                cursor.close();
             }
-        } catch (JSONException e) {
-            e.printStackTrace();
+        } catch (Exception e) {
+            Log.e(TAG, "Error loading precise battery data", e);
         }
 
         return data;
     }
 
-    private void saveData() {
-        JSONArray jsonArray = new JSONArray();
-
-        try {
-            for (PreciseBatteryData data : dataPoints) {
-                JSONObject obj = new JSONObject();
-                obj.put("timestamp", data.getTimestamp());
-                obj.put("preciseLevel", data.getPreciseLevel());
-                obj.put("charging", data.isCharging());
-                jsonArray.put(obj);
+    private static void parseJson(String jsonString, ArrayList<PreciseBatteryData> out) throws IOException {
+        try (JsonReader reader = new JsonReader(new StringReader(jsonString))) {
+            reader.beginArray();
+            while (reader.hasNext()) {
+                long timestamp = 0;
+                float preciseLevel = 0f;
+                boolean charging = false;
+                reader.beginObject();
+                while (reader.hasNext()) {
+                    String name = reader.nextName();
+                    if ("timestamp".equals(name)) {
+                        timestamp = reader.nextLong();
+                    } else if ("preciseLevel".equals(name)) {
+                        preciseLevel = (float) reader.nextDouble();
+                    } else if ("charging".equals(name)) {
+                        charging = reader.nextBoolean();
+                    } else {
+                        reader.skipValue();
+                    }
+                }
+                reader.endObject();
+                out.add(new PreciseBatteryData(timestamp, preciseLevel, charging));
             }
-
-            String jsonString = jsonArray.toString();
-
-            // Use ContentProvider to save data
-            ContentValues values = new ContentValues();
-            values.put(COLUMN_DATA, jsonString);
-            context.getContentResolver().insert(DataProvider.PRECISE_CONTENT_URI, values);
-        } catch (JSONException e) {
-            e.printStackTrace();
+            reader.endArray();
         }
     }
 
-    public synchronized void clearOldData(int hours) {
-        long cutoffTime = System.currentTimeMillis() - (hours * 60 * 60 * 1000L);
-        List<PreciseBatteryData> filteredData = new ArrayList<>();
+    private void scheduleSave(boolean immediate) {
+        final ArrayList<PreciseBatteryData> snapshot = new ArrayList<>(dataPoints);
+        Runnable task = () -> persistSnapshot(snapshot);
+        if (immediate) {
+            BackgroundExecutor.runIoNow(IO_KEY, task);
+        } else {
+            BackgroundExecutor.scheduleIoDebounced(IO_KEY, task, SAVE_DEBOUNCE_MS);
+        }
+    }
 
-        for (PreciseBatteryData data : dataPoints) {
-            if (data.getTimestamp() >= cutoffTime) {
-                filteredData.add(data);
+    private void persistSnapshot(List<PreciseBatteryData> snapshot) {
+        int n = snapshot.size();
+        StringBuilder sb = new StringBuilder(Math.max(16, n * 64));
+        sb.append('[');
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(',');
+            PreciseBatteryData d = snapshot.get(i);
+            sb.append("{\"timestamp\":").append(d.getTimestamp())
+              .append(",\"preciseLevel\":").append(d.getPreciseLevel())
+              .append(",\"charging\":").append(d.isCharging())
+              .append('}');
+        }
+        sb.append(']');
+
+        ContentValues values = new ContentValues();
+        values.put(COLUMN_DATA, sb.toString());
+        context.getContentResolver().insert(DataProvider.PRECISE_CONTENT_URI, values);
+    }
+
+    public synchronized void clearOldData(int hours) {
+        long cutoffTime = System.currentTimeMillis() - (hours * 3600000L);
+        int size = dataPoints.size();
+        int low = 0;
+        int high = size;
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (dataPoints.get(mid).getTimestamp() < cutoffTime) {
+                low = mid + 1;
+            } else {
+                high = mid;
             }
         }
-
-        dataPoints = filteredData;
-        saveData();
+        if (low > 0) {
+            dataPoints.subList(0, low).clear();
+            scheduleSave(true);
+        }
     }
 
     /**
      * Get hybrid data points: uses precise data where available, fills gaps with integer data.
-     * @param context Application context
-     * @param hours Number of hours to retrieve
-     * @param getPreviousPoint Whether to include a point before the time range for interpolation
-     * @return List of hybrid data points (precise when available and enabled, integer otherwise)
      */
     public static List<HybridBatteryData> getHybridDataPoints(Context context, int hours, boolean getPreviousPoint) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
         boolean usePrecise = prefs.getBoolean("use_precise_battery", false);
 
-        List<HybridBatteryData> result = new ArrayList<>();
-
         if (!usePrecise) {
-            // Use integer data only
             BatteryDataManager intManager = BatteryDataManager.getInstance(context);
             List<BatteryData> intData = intManager.getDataPoints(hours, getPreviousPoint);
+            ArrayList<HybridBatteryData> result = new ArrayList<>(intData.size());
 
-            for (BatteryData data : intData) {
+            for (int i = 0, n = intData.size(); i < n; i++) {
+                BatteryData data = intData.get(i);
+                int level = data.getLevel();
                 result.add(new HybridBatteryData(
                     data.getTimestamp(),
-                    data.getLevel(),
-                    (float) data.getLevel(),
+                    level,
+                    (float) level,
                     data.isCharging(),
-                    false // not precise
+                    false
                 ));
             }
             return result;
         }
 
-        // Get precise and integer data
         PreciseBatteryDataManager preciseManager = PreciseBatteryDataManager.getInstance(context);
-        BatteryDataManager intManager = BatteryDataManager.getInstance(context);
-
         List<PreciseBatteryData> preciseData = preciseManager.getDataPoints(hours, getPreviousPoint);
 
-        long cutoffTime = System.currentTimeMillis() - (hours * 60 * 60 * 1000L);
+        long cutoffTime = System.currentTimeMillis() - (hours * 3600000L);
         long oldestPreciseTime = preciseManager.getOldestTimestamp();
 
-        // If precise data doesn't cover the full range, get integer data for the gap
-        if (preciseData.isEmpty() || oldestPreciseTime > cutoffTime) {
-            // Calculate how many hours of integer data we need
-            int intHoursNeeded = hours;
-            if (oldestPreciseTime > 0) {
-                long gapMillis = oldestPreciseTime - cutoffTime;
-                intHoursNeeded = (int) Math.ceil(gapMillis / (60.0 * 60 * 1000));
-            }
+        ArrayList<HybridBatteryData> result = new ArrayList<>(preciseData.size() + 32);
 
-            // Get integer data to fill the gap
+        // If precise data doesn't cover the full range, fill the leading gap with integer data
+        if (preciseData.isEmpty() || oldestPreciseTime > cutoffTime) {
+            BatteryDataManager intManager = BatteryDataManager.getInstance(context);
             List<BatteryData> intData = intManager.getDataPoints(hours, getPreviousPoint);
 
-            for (BatteryData data : intData) {
-                // Only add integer data that's before the oldest precise data
+            for (int i = 0, n = intData.size(); i < n; i++) {
+                BatteryData data = intData.get(i);
                 if (oldestPreciseTime < 0 || data.getTimestamp() < oldestPreciseTime) {
+                    int level = data.getLevel();
                     result.add(new HybridBatteryData(
                         data.getTimestamp(),
-                        data.getLevel(),
-                        (float) data.getLevel(),
+                        level,
+                        (float) level,
                         data.isCharging(),
-                        false // not precise
+                        false
                     ));
+                } else {
+                    break; // intData is chronologically sorted
                 }
             }
         }
 
-        // Add precise data
-        for (PreciseBatteryData data : preciseData) {
+        // Append precise data (all timestamps >= oldestPreciseTime, already sorted)
+        for (int i = 0, n = preciseData.size(); i < n; i++) {
+            PreciseBatteryData data = preciseData.get(i);
+            float level = data.getPreciseLevel();
             result.add(new HybridBatteryData(
                 data.getTimestamp(),
-                (int) Math.round(data.getPreciseLevel()),
-                data.getPreciseLevel(),
+                Math.round(level),
+                level,
                 data.isCharging(),
-                true // is precise
+                true
             ));
         }
-
-        // Sort by timestamp (should already be sorted, but ensure it)
-        result.sort((a, b) -> Long.compare(a.getTimestamp(), b.getTimestamp()));
 
         return result;
     }

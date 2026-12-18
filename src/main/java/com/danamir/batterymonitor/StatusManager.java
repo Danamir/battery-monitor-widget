@@ -3,30 +3,40 @@ package com.danamir.batterymonitor;
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
+import android.util.JsonReader;
+import android.util.Log;
 
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
-
+import java.io.IOException;
+import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.List;
 
 public class StatusManager {
+    private static final String TAG = "StatusManager";
+    private static final String IO_KEY = "status_data";
+    private static final long SAVE_DEBOUNCE_MS = 1000L;
     private static final int MAX_STATUS_ENTRIES = 10000;
-    private static StatusManager instance;
+    private static volatile StatusManager instance;
     private final Context context;
-    private List<StatusData> statusList;
+    private ArrayList<StatusData> statusList;
 
     private StatusManager(Context context) {
         this.context = context.getApplicationContext();
         statusList = loadData();
     }
 
-    public static synchronized StatusManager getInstance(Context context) {
-        if (instance == null) {
-            instance = new StatusManager(context.getApplicationContext());
+    public static StatusManager getInstance(Context context) {
+        StatusManager local = instance;
+        if (local == null) {
+            synchronized (StatusManager.class) {
+                local = instance;
+                if (local == null) {
+                    local = new StatusManager(context.getApplicationContext());
+                    instance = local;
+                }
+            }
         }
-        return instance;
+        return local;
     }
 
     /**
@@ -35,12 +45,11 @@ public class StatusManager {
     public synchronized void addStatus(String statusName, long startTimestamp, long endTimestamp) {
         statusList.add(new StatusData(statusName, startTimestamp, endTimestamp));
 
-        // Keep only recent data
         if (statusList.size() > MAX_STATUS_ENTRIES) {
-            statusList = statusList.subList(statusList.size() - MAX_STATUS_ENTRIES, statusList.size());
+            statusList.subList(0, statusList.size() - MAX_STATUS_ENTRIES).clear();
         }
 
-        saveData();
+        scheduleSave(false);
     }
 
     /**
@@ -61,13 +70,11 @@ public class StatusManager {
      * End the most recent ongoing status with the given name
      */
     public synchronized void endStatus(String statusName, long endTimestamp) {
-        // Find the most recent ongoing status with this name
         for (int i = statusList.size() - 1; i >= 0; i--) {
             StatusData status = statusList.get(i);
             if (status.getStatusName().equals(statusName) && status.isOngoing()) {
-                // Replace with ended status
                 statusList.set(i, new StatusData(statusName, status.getStartTimestamp(), endTimestamp));
-                saveData();
+                scheduleSave(false);
                 return;
             }
         }
@@ -77,11 +84,11 @@ public class StatusManager {
      * Get all status data within the specified time range
      */
     public synchronized List<StatusData> getStatusData(int hours) {
-        long cutoffTime = System.currentTimeMillis() - (hours * 60 * 60 * 1000L);
-        List<StatusData> filteredData = new ArrayList<>();
+        long cutoffTime = System.currentTimeMillis() - (hours * 3600000L);
+        ArrayList<StatusData> filteredData = new ArrayList<>();
 
-        for (StatusData status : statusList) {
-            // Include if start or end is within range, or if it spans the range
+        for (int i = 0, n = statusList.size(); i < n; i++) {
+            StatusData status = statusList.get(i);
             if (status.getStartTimestamp() >= cutoffTime ||
                 (status.getEndTimestamp() >= cutoffTime && status.getEndTimestamp() > 0) ||
                 (status.isOngoing() && status.getStartTimestamp() < cutoffTime)) {
@@ -96,11 +103,15 @@ public class StatusManager {
      * Get all status data for specific status names within the specified time range
      */
     public synchronized List<StatusData> getStatusData(List<String> statusNames, int hours) {
-        List<StatusData> allData = getStatusData(hours);
-        List<StatusData> filteredData = new ArrayList<>();
+        long cutoffTime = System.currentTimeMillis() - (hours * 3600000L);
+        ArrayList<StatusData> filteredData = new ArrayList<>();
 
-        for (StatusData status : allData) {
-            if (statusNames.contains(status.getStatusName())) {
+        for (int i = 0, n = statusList.size(); i < n; i++) {
+            StatusData status = statusList.get(i);
+            if ((status.getStartTimestamp() >= cutoffTime ||
+                (status.getEndTimestamp() >= cutoffTime && status.getEndTimestamp() > 0) ||
+                (status.isOngoing() && status.getStartTimestamp() < cutoffTime))
+                && statusNames.contains(status.getStatusName())) {
                 filteredData.add(status);
             }
         }
@@ -112,78 +123,132 @@ public class StatusManager {
      * Get all status data for a specific status name within the specified time range
      */
     public synchronized List<StatusData> getStatusData(String statusName, int hours) {
-        return getStatusData(List.of(statusName), hours);
+        long cutoffTime = System.currentTimeMillis() - (hours * 3600000L);
+        ArrayList<StatusData> filteredData = new ArrayList<>();
+
+        for (int i = 0, n = statusList.size(); i < n; i++) {
+            StatusData status = statusList.get(i);
+            if (statusName.equals(status.getStatusName()) &&
+                (status.getStartTimestamp() >= cutoffTime ||
+                (status.getEndTimestamp() >= cutoffTime && status.getEndTimestamp() > 0) ||
+                (status.isOngoing() && status.getStartTimestamp() < cutoffTime))) {
+                filteredData.add(status);
+            }
+        }
+
+        return filteredData;
     }
 
-    private List<StatusData> loadData() {
-        List<StatusData> data = new ArrayList<>();
+    private ArrayList<StatusData> loadData() {
+        ArrayList<StatusData> data = new ArrayList<>();
 
-        try {
-            Cursor cursor = context.getContentResolver().query(
+        try (Cursor cursor = context.getContentResolver().query(
                 StatusProvider.CONTENT_URI,
                 null, null, null, null
-            );
-
-            if (cursor != null) {
-                if (cursor.moveToFirst()) {
-                    int dataIndex = cursor.getColumnIndex("data");
-                    if (dataIndex != -1) {
-                        String jsonString = cursor.getString(dataIndex);
-                        JSONArray jsonArray = new JSONArray(jsonString);
-                        for (int i = 0; i < jsonArray.length(); i++) {
-                            JSONObject obj = jsonArray.getJSONObject(i);
-                            data.add(new StatusData(
-                                obj.getString("name"),
-                                obj.getLong("start"),
-                                obj.getLong("end")
-                            ));
-                        }
+        )) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int dataIndex = cursor.getColumnIndex("data");
+                if (dataIndex != -1) {
+                    String jsonString = cursor.getString(dataIndex);
+                    if (jsonString != null && jsonString.length() > 2) {
+                        parseJson(jsonString, data);
                     }
                 }
-                cursor.close();
             }
-        } catch (JSONException e) {
-            e.printStackTrace();
+        } catch (Exception e) {
+            Log.e(TAG, "Error loading status data", e);
         }
 
         return data;
     }
 
-    private void saveData() {
-        JSONArray jsonArray = new JSONArray();
-
-        try {
-            for (StatusData status : statusList) {
-                JSONObject obj = new JSONObject();
-                obj.put("name", status.getStatusName());
-                obj.put("start", status.getStartTimestamp());
-                obj.put("end", status.getEndTimestamp());
-                jsonArray.put(obj);
+    private static void parseJson(String jsonString, ArrayList<StatusData> out) throws IOException {
+        try (JsonReader reader = new JsonReader(new StringReader(jsonString))) {
+            reader.beginArray();
+            while (reader.hasNext()) {
+                String statusName = "";
+                long start = 0;
+                long end = 0;
+                reader.beginObject();
+                while (reader.hasNext()) {
+                    String key = reader.nextName();
+                    if ("name".equals(key)) {
+                        statusName = reader.nextString();
+                    } else if ("start".equals(key)) {
+                        start = reader.nextLong();
+                    } else if ("end".equals(key)) {
+                        end = reader.nextLong();
+                    } else {
+                        reader.skipValue();
+                    }
+                }
+                reader.endObject();
+                out.add(new StatusData(statusName, start, end));
             }
+            reader.endArray();
+        }
+    }
 
-            String jsonString = jsonArray.toString();
+    private void scheduleSave(boolean immediate) {
+        final ArrayList<StatusData> snapshot = new ArrayList<>(statusList);
+        Runnable task = () -> persistSnapshot(snapshot);
+        if (immediate) {
+            BackgroundExecutor.runIoNow(IO_KEY, task);
+        } else {
+            BackgroundExecutor.scheduleIoDebounced(IO_KEY, task, SAVE_DEBOUNCE_MS);
+        }
+    }
 
-            // Use ContentProvider to save data
-            ContentValues values = new ContentValues();
-            values.put("data", jsonString);
-            context.getContentResolver().insert(StatusProvider.CONTENT_URI, values);
-        } catch (JSONException e) {
-            e.printStackTrace();
+    private void persistSnapshot(List<StatusData> snapshot) {
+        int n = snapshot.size();
+        StringBuilder sb = new StringBuilder(Math.max(16, n * 64));
+        sb.append('[');
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(',');
+            StatusData status = snapshot.get(i);
+            sb.append("{\"name\":\"");
+            appendJsonEscaped(sb, status.getStatusName());
+            sb.append("\",\"start\":").append(status.getStartTimestamp())
+              .append(",\"end\":").append(status.getEndTimestamp())
+              .append('}');
+        }
+        sb.append(']');
+
+        ContentValues values = new ContentValues();
+        values.put("data", sb.toString());
+        context.getContentResolver().insert(StatusProvider.CONTENT_URI, values);
+    }
+
+    private static void appendJsonEscaped(StringBuilder sb, String s) {
+        if (s == null) return;
+        for (int i = 0, len = s.length(); i < len; i++) {
+            char c = s.charAt(i);
+            if (c == '"' || c == '\\') {
+                sb.append('\\').append(c);
+            } else if (c == '\n') {
+                sb.append("\\n");
+            } else if (c == '\r') {
+                sb.append("\\r");
+            } else if (c == '\t') {
+                sb.append("\\t");
+            } else {
+                sb.append(c);
+            }
         }
     }
 
     public synchronized void clearOldData(int hours) {
-        long cutoffTime = System.currentTimeMillis() - (hours * 60 * 60 * 1000L);
-        List<StatusData> filteredData = new ArrayList<>();
+        long cutoffTime = System.currentTimeMillis() - (hours * 3600000L);
+        ArrayList<StatusData> filteredData = new ArrayList<>();
 
-        for (StatusData status : statusList) {
-            // Keep if it starts after cutoff, or if ongoing
+        for (int i = 0, n = statusList.size(); i < n; i++) {
+            StatusData status = statusList.get(i);
             if (status.getStartTimestamp() >= cutoffTime || status.isOngoing()) {
                 filteredData.add(status);
             }
         }
 
         statusList = filteredData;
-        saveData();
+        scheduleSave(true);
     }
 }

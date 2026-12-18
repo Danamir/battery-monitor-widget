@@ -36,6 +36,24 @@ public class DataProvider extends ContentProvider {
     private static final String PREF_MEAN_CHARGE_RATE = "mean_charge_rate";
     private static final String PREF_MEAN_DISCHARGE_RATE = "mean_discharge_rate";
 
+    // In-memory cache for all-time statistics
+    private static volatile boolean statsLoaded = false;
+    private static long cachedTotalChargeTime = 0;
+    private static long cachedTotalDischargeTime = 0;
+    private static double cachedMeanChargeRate = 0;
+    private static double cachedMeanDischargeRate = 0;
+
+    private static synchronized void ensureStatsLoaded(Context context) {
+        if (!statsLoaded) {
+            SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+            cachedTotalChargeTime = prefs.getLong(PREF_TOTAL_CHARGE_TIME, 0);
+            cachedTotalDischargeTime = prefs.getLong(PREF_TOTAL_DISCHARGE_TIME, 0);
+            cachedMeanChargeRate = Double.longBitsToDouble(prefs.getLong(PREF_MEAN_CHARGE_RATE, 0));
+            cachedMeanDischargeRate = Double.longBitsToDouble(prefs.getLong(PREF_MEAN_DISCHARGE_RATE, 0));
+            statsLoaded = true;
+        }
+    }
+
     @Override
     public boolean onCreate() {
         return true;
@@ -150,26 +168,19 @@ public class DataProvider extends ContentProvider {
      * @param newRate The new charge rate in %/hour
      * @param newTime The time duration for this rate in milliseconds
      */
-    public static void updateChargeStats(Context context, double newRate, long newTime) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+    public static synchronized void updateChargeStats(Context context, double newRate, long newTime) {
+        ensureStatsLoaded(context);
 
-        long totalTime = prefs.getLong(PREF_TOTAL_CHARGE_TIME, 0);
-        double meanRate = Double.longBitsToDouble(prefs.getLong(PREF_MEAN_CHARGE_RATE, 0));
-
-        // Calculate new weighted mean
-        double newMean;
-        if (totalTime == 0) {
-            newMean = newRate;
+        if (cachedTotalChargeTime == 0) {
+            cachedMeanChargeRate = newRate;
         } else {
-            newMean = (meanRate * totalTime + newRate * newTime) / (totalTime + newTime);
+            cachedMeanChargeRate = (cachedMeanChargeRate * cachedTotalChargeTime + newRate * newTime) / (cachedTotalChargeTime + newTime);
         }
+        cachedTotalChargeTime += newTime;
 
-        totalTime += newTime;
-
-        // Store updated values
-        prefs.edit()
-            .putLong(PREF_TOTAL_CHARGE_TIME, totalTime)
-            .putLong(PREF_MEAN_CHARGE_RATE, Double.doubleToRawLongBits(newMean))
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+            .putLong(PREF_TOTAL_CHARGE_TIME, cachedTotalChargeTime)
+            .putLong(PREF_MEAN_CHARGE_RATE, Double.doubleToRawLongBits(cachedMeanChargeRate))
             .apply();
     }
 
@@ -180,29 +191,21 @@ public class DataProvider extends ContentProvider {
      * @param oldRate The old charge rate to remove in %/hour
      * @param oldTime The time duration to remove in milliseconds
      */
-    public static void removeChargeStats(Context context, double oldRate, long oldTime) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+    public static synchronized void removeChargeStats(Context context, double oldRate, long oldTime) {
+        ensureStatsLoaded(context);
 
-        long totalTime = prefs.getLong(PREF_TOTAL_CHARGE_TIME, 0);
-        double meanRate = Double.longBitsToDouble(prefs.getLong(PREF_MEAN_CHARGE_RATE, 0));
-
-        // Calculate new weighted mean by removing the old contribution
-        if (totalTime > oldTime) {
-            double newMean = (meanRate * totalTime - oldRate * oldTime) / (totalTime - oldTime);
-            totalTime -= oldTime;
-
-            // Store updated values
-            prefs.edit()
-                .putLong(PREF_TOTAL_CHARGE_TIME, totalTime)
-                .putLong(PREF_MEAN_CHARGE_RATE, Double.doubleToRawLongBits(newMean))
-                .apply();
+        if (cachedTotalChargeTime > oldTime) {
+            cachedMeanChargeRate = (cachedMeanChargeRate * cachedTotalChargeTime - oldRate * oldTime) / (cachedTotalChargeTime - oldTime);
+            cachedTotalChargeTime -= oldTime;
         } else {
-            // If we're removing all the time, reset to zero
-            prefs.edit()
-                .putLong(PREF_TOTAL_CHARGE_TIME, 0)
-                .putLong(PREF_MEAN_CHARGE_RATE, 0)
-                .apply();
+            cachedTotalChargeTime = 0;
+            cachedMeanChargeRate = 0;
         }
+
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+            .putLong(PREF_TOTAL_CHARGE_TIME, cachedTotalChargeTime)
+            .putLong(PREF_MEAN_CHARGE_RATE, Double.doubleToRawLongBits(cachedMeanChargeRate))
+            .apply();
     }
 
     /**
@@ -212,26 +215,19 @@ public class DataProvider extends ContentProvider {
      * @param newRate The new discharge rate in %/hour (positive value)
      * @param newTime The time duration for this rate in milliseconds
      */
-    public static void updateDischargeStats(Context context, double newRate, long newTime) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+    public static synchronized void updateDischargeStats(Context context, double newRate, long newTime) {
+        ensureStatsLoaded(context);
 
-        long totalTime = prefs.getLong(PREF_TOTAL_DISCHARGE_TIME, 0);
-        double meanRate = Double.longBitsToDouble(prefs.getLong(PREF_MEAN_DISCHARGE_RATE, 0));
-
-        // Calculate new weighted mean
-        double newMean;
-        if (totalTime == 0) {
-            newMean = newRate;
+        if (cachedTotalDischargeTime == 0) {
+            cachedMeanDischargeRate = newRate;
         } else {
-            newMean = (meanRate * totalTime + newRate * newTime) / (totalTime + newTime);
+            cachedMeanDischargeRate = (cachedMeanDischargeRate * cachedTotalDischargeTime + newRate * newTime) / (cachedTotalDischargeTime + newTime);
         }
+        cachedTotalDischargeTime += newTime;
 
-        totalTime += newTime;
-
-        // Store updated values
-        prefs.edit()
-            .putLong(PREF_TOTAL_DISCHARGE_TIME, totalTime)
-            .putLong(PREF_MEAN_DISCHARGE_RATE, Double.doubleToRawLongBits(newMean))
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+            .putLong(PREF_TOTAL_DISCHARGE_TIME, cachedTotalDischargeTime)
+            .putLong(PREF_MEAN_DISCHARGE_RATE, Double.doubleToRawLongBits(cachedMeanDischargeRate))
             .apply();
     }
 
@@ -242,29 +238,40 @@ public class DataProvider extends ContentProvider {
      * @param oldRate The old discharge rate to remove in %/hour (positive value)
      * @param oldTime The time duration to remove in milliseconds
      */
-    public static void removeDischargeStats(Context context, double oldRate, long oldTime) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+    public static synchronized void removeDischargeStats(Context context, double oldRate, long oldTime) {
+        ensureStatsLoaded(context);
 
-        long totalTime = prefs.getLong(PREF_TOTAL_DISCHARGE_TIME, 0);
-        double meanRate = Double.longBitsToDouble(prefs.getLong(PREF_MEAN_DISCHARGE_RATE, 0));
-
-        // Calculate new weighted mean by removing the old contribution
-        if (totalTime > oldTime) {
-            double newMean = (meanRate * totalTime - oldRate * oldTime) / (totalTime - oldTime);
-            totalTime -= oldTime;
-
-            // Store updated values
-            prefs.edit()
-                .putLong(PREF_TOTAL_DISCHARGE_TIME, totalTime)
-                .putLong(PREF_MEAN_DISCHARGE_RATE, Double.doubleToRawLongBits(newMean))
-                .apply();
+        if (cachedTotalDischargeTime > oldTime) {
+            cachedMeanDischargeRate = (cachedMeanDischargeRate * cachedTotalDischargeTime - oldRate * oldTime) / (cachedTotalDischargeTime - oldTime);
+            cachedTotalDischargeTime -= oldTime;
         } else {
-            // If we're removing all the time, reset to zero
-            prefs.edit()
-                .putLong(PREF_TOTAL_DISCHARGE_TIME, 0)
-                .putLong(PREF_MEAN_DISCHARGE_RATE, 0)
-                .apply();
+            cachedTotalDischargeTime = 0;
+            cachedMeanDischargeRate = 0;
         }
+
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+            .putLong(PREF_TOTAL_DISCHARGE_TIME, cachedTotalDischargeTime)
+            .putLong(PREF_MEAN_DISCHARGE_RATE, Double.doubleToRawLongBits(cachedMeanDischargeRate))
+            .apply();
+    }
+
+    /**
+     * Batch-sets all statistics in a single SharedPreferences commit.
+     */
+    public static synchronized void setStats(Context context, long totalChargeTime, double meanChargeRate,
+                                             long totalDischargeTime, double meanDischargeRate) {
+        cachedTotalChargeTime = totalChargeTime;
+        cachedMeanChargeRate = meanChargeRate;
+        cachedTotalDischargeTime = totalDischargeTime;
+        cachedMeanDischargeRate = meanDischargeRate;
+        statsLoaded = true;
+
+        PreferenceManager.getDefaultSharedPreferences(context).edit()
+            .putLong(PREF_TOTAL_CHARGE_TIME, totalChargeTime)
+            .putLong(PREF_MEAN_CHARGE_RATE, Double.doubleToRawLongBits(meanChargeRate))
+            .putLong(PREF_TOTAL_DISCHARGE_TIME, totalDischargeTime)
+            .putLong(PREF_MEAN_DISCHARGE_RATE, Double.doubleToRawLongBits(meanDischargeRate))
+            .apply();
     }
 
     /**
@@ -272,8 +279,8 @@ public class DataProvider extends ContentProvider {
      * @return Mean charge rate in %/hour
      */
     public static double getMeanChargeRate(Context context) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-        return Double.longBitsToDouble(prefs.getLong(PREF_MEAN_CHARGE_RATE, 0));
+        ensureStatsLoaded(context);
+        return cachedMeanChargeRate;
     }
 
     /**
@@ -281,8 +288,8 @@ public class DataProvider extends ContentProvider {
      * @return Mean discharge rate in %/hour (positive value)
      */
     public static double getMeanDischargeRate(Context context) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-        return Double.longBitsToDouble(prefs.getLong(PREF_MEAN_DISCHARGE_RATE, 0));
+        ensureStatsLoaded(context);
+        return cachedMeanDischargeRate;
     }
 
     /**
@@ -290,8 +297,8 @@ public class DataProvider extends ContentProvider {
      * @return Total charge time in milliseconds
      */
     public static long getTotalChargeTime(Context context) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-        return prefs.getLong(PREF_TOTAL_CHARGE_TIME, 0);
+        ensureStatsLoaded(context);
+        return cachedTotalChargeTime;
     }
 
     /**
@@ -299,20 +306,14 @@ public class DataProvider extends ContentProvider {
      * @return Total discharge time in milliseconds
      */
     public static long getTotalDischargeTime(Context context) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-        return prefs.getLong(PREF_TOTAL_DISCHARGE_TIME, 0);
+        ensureStatsLoaded(context);
+        return cachedTotalDischargeTime;
     }
 
     /**
      * Resets all statistics to zero
      */
-    public static void resetStats(Context context) {
-        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-        prefs.edit()
-            .putLong(PREF_TOTAL_CHARGE_TIME, 0)
-            .putLong(PREF_TOTAL_DISCHARGE_TIME, 0)
-            .putLong(PREF_MEAN_CHARGE_RATE, 0)
-            .putLong(PREF_MEAN_DISCHARGE_RATE, 0)
-            .apply();
+    public static synchronized void resetStats(Context context) {
+        setStats(context, 0, 0.0, 0, 0.0);
     }
 }
